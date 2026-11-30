@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 import joblib
 import numpy as np
@@ -74,6 +75,47 @@ def predict_hybrid(df_features: pd.DataFrame, poisson_model, svr_model, scaler):
     raw_sum = poisson_pred + svr_resid_pred
     hybrid_pred = np.maximum(0.0, raw_sum)
     return poisson_pred, svr_resid_pred, hybrid_pred, raw_sum
+
+
+def poisson_pmf(k: int, lam: float) -> float:
+    """P(Y = k) for Poisson(lam)."""
+    if lam < 0 or k < 0:
+        return 0.0
+    if lam == 0.0:
+        return 1.0 if k == 0 else 0.0
+    return math.exp(k * math.log(lam) - lam - math.lgamma(k + 1))
+
+
+def poisson_cdf(k: int, lam: float) -> float:
+    """P(Y <= k) for Poisson(lam)."""
+    if k < 0:
+        return 0.0
+    return sum(poisson_pmf(i, lam) for i in range(k + 1))
+
+
+def prob_next_integer_count(
+    lam: float, prob_threshold: float = 0.50, max_steps: int = 10
+) -> tuple[int, int, float, float]:
+    """
+    Steps up from floor(lam) to the next integer whenever P(Y >= target) >= prob_threshold.
+    Returns (count_pred, next_int, prob_ge_next, prob_eq_next).
+    """
+    lam = max(0.0, float(lam))
+    base_floor = int(math.floor(lam))
+    next_int = base_floor + 1
+    prob_ge_next = max(0.0, min(1.0, 1.0 - poisson_cdf(base_floor, lam)))
+    prob_eq_next = max(0.0, min(1.0, poisson_pmf(next_int, lam)))
+
+    count_pred = base_floor
+    for step in range(1, max_steps + 1):
+        target = base_floor + step
+        p_ge = max(0.0, min(1.0, 1.0 - poisson_cdf(target - 1, lam)))
+        if p_ge >= prob_threshold:
+            count_pred = target
+        else:
+            break
+
+    return count_pred, next_int, prob_ge_next, prob_eq_next
 
 
 def percentile_rank(dist: np.ndarray, value: float) -> float:
@@ -292,6 +334,9 @@ def format_text_risk_report(
     h_val: float,
     p_val: float,
     r_val: float,
+    count_pred: int,
+    next_int: int,
+    p_ge_next: float,
     risk_tier: str,
     global_risk_df: pd.DataFrame,
     cust_risk_df: pd.DataFrame,
@@ -302,6 +347,8 @@ def format_text_risk_report(
         "=" * 42,
         f"Overall Risk Tier:           {risk_tier}",
         f"Hybrid Predicted Frequency:  {h_val:.4f}",
+        f"Probability-Based Count:     {count_pred:d}",
+        f"P(Count >= {next_int}):              {p_ge_next * 100:.1f}%",
         f"Poisson Baseline Prediction: {p_val:.4f}",
         f"SVR Residual Adjustment:     {r_val:+.4f}",
         "",
@@ -339,6 +386,22 @@ def format_text_risk_report(
 
 st.title("Insurance Claims Frequency Predictor")
 st.caption("Hybrid Poisson Regression + Linear SVR Residual Model")
+
+with st.expander("How Prediction Works in This App"):
+    st.markdown(
+        """
+        This Streamlit app loads your pre-trained model artifacts from `hybrid_claims_model.pkl` once using `@st.cache_resource` and scores a customer profile in five steps:
+
+        1. **Feature Preparation & Ratio Calculation:** Collects driver, policy, vehicle, region, and accident cause inputs. If `Age_to_Experience_ratio` is not entered manually, it computes `Customer_Age / Driver_Experience_Years` (falling back to `Customer_Age` when experience is `0`). Single-choice dropdowns map mutually exclusive dummy indicators (`1.0` for the selected category, `0.0` otherwise).
+        2. **Schema & Column Alignment:** Builds a single-row DataFrame, adds the intercept column `const = 1.0`, and reindexes to `feature_columns` so the exact predictor order and rank-cleaned columns from training are preserved.
+        3. **Hybrid Rate Prediction:**
+           - **Poisson GLM Baseline:** Predicts expected claims frequency $\\hat{\\mu}_{\\text{Poisson}}$ using the fitted log-link Generalized Linear Model.
+           - **Linear SVR Residual Adjustment:** Scales the feature vector with the fitted `StandardScaler` and predicts the residual correction $\\hat{r}_{\\text{SVR}}$ from the Linear Support Vector Regressor trained on Poisson training residuals.
+           - **Non-Negative Hybrid Frequency:** Combines both parts and clips at zero: $\\hat{\\lambda}_{\\text{Hybrid}} = \\max(0,\\, \\hat{\\mu}_{\\text{Poisson}} + \\hat{r}_{\\text{SVR}})$.
+        4. **Next-Integer Probability Count:** Uses $\\hat{\\lambda}_{\\text{Hybrid}}$ as a Poisson rate parameter to compute the probability of reaching the next integer count, $P(Y \\ge k + 1) = 1 - P(Y \\le k)$, stepping up from $\\lfloor \\hat{\\lambda}_{\\text{Hybrid}} \\rfloor$ whenever that probability meets or exceeds your chosen threshold.
+        5. **Diagnostics & Risk Reporting:** Evaluates feature contributions (Poisson $\\text{IRR} = e^{\\beta}$ and SVR weights), training percentile rank, out-of-range checks, local sensitivity, and optional evaluation metrics.
+        """
+    )
 
 try:
     artifacts = load_artifacts(MODEL_PATH)
@@ -407,6 +470,14 @@ with st.form("claims_frequency_form"):
             options=["None / Baseline", "Speeding", "Theft", "Weather"],
             index=0,
         )
+        prob_cutoff = st.slider(
+            "Next-Integer Probability Cutoff",
+            min_value=0.05,
+            max_value=0.95,
+            value=0.50,
+            step=0.05,
+            help="Steps up to the next integer count when P(Count >= next_int) reaches this threshold.",
+        )
 
     submitted = st.form_submit_button("Predict Claims Frequency", type="primary")
 
@@ -435,13 +506,22 @@ if submitted:
     h_val = float(hybrid_pred[0])
     raw_val = float(raw_sum[0])
 
+    count_pred, next_int, p_ge_next, p_eq_next = prob_next_integer_count(
+        h_val, prob_threshold=prob_cutoff
+    )
+
     st.divider()
     st.subheader("Prediction Results")
 
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Hybrid Predicted Frequency", f"{h_val:.4f}")
-    m2.metric("Poisson Baseline Prediction", f"{p_val:.4f}")
-    m3.metric("SVR Residual Adjustment", f"{r_val:+.4f}")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Predicted Count (Prob. Rule)", f"{count_pred:d}")
+    m2.metric("Hybrid Expected Frequency", f"{h_val:.4f}")
+    m3.metric(f"P(Count >= {next_int})", f"{p_ge_next * 100:.1f}%")
+    m4.metric(f"P(Count == {next_int})", f"{p_eq_next * 100:.1f}%")
+
+    s1, s2 = st.columns(2)
+    s1.metric("Poisson Baseline Prediction", f"{p_val:.4f}")
+    s2.metric("SVR Residual Adjustment", f"{r_val:+.4f}")
 
     if raw_val < 0.0:
         st.warning(
@@ -535,7 +615,16 @@ if submitted:
         st.bar_chart(chart_df)
 
     report_text = format_text_risk_report(
-        user_inputs, h_val, p_val, r_val, risk_tier, global_risk_df, cust_risk_df
+        user_inputs,
+        h_val,
+        p_val,
+        r_val,
+        count_pred,
+        next_int,
+        p_ge_next,
+        risk_tier,
+        global_risk_df,
+        cust_risk_df,
     )
     st.download_button(
         label="Download Risk Factor Report (.txt)",
